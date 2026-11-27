@@ -1,0 +1,311 @@
+"""Reusable OpenAI-compatible chat client with streaming, retries, and tools."""
+from __future__ import annotations
+
+import json
+import inspect
+import logging
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Iterable, Mapping
+
+import openai
+from dotenv import load_dotenv
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5
+BACKOFF_DELAYS = (1.0, 2.0, 4.0, 8.0)
+
+
+@dataclass
+class Reply:
+    content: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    model: str = ""
+    streamed: bool = False
+    chunks: int = 0
+    latency_ms: int = 0
+
+
+class RunLog:
+    """Append JSON serializable events to a JSON Lines file."""
+
+    def __init__(self, path: str | os.PathLike[str] | None = None):
+        self.path = os.fspath(path) if path is not None else None
+
+    def write(self, **event: Any) -> None:
+        if self.path is None:
+            return
+        with open(self.path, "a", encoding="utf-8") as log_file:
+            log_file.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+
+
+def _retry_after_seconds(error: openai.RateLimitError) -> float | None:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    value = headers.get("retry-after") or headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(str(value))
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _tool_call(call_id: str | None, name: str | None, arguments: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments or "{}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool call arguments must decode to a JSON object.")
+    if not name:
+        raise ValueError("The model returned a tool call without a function name.")
+    return {"id": call_id or f"call_{uuid.uuid4().hex}", "name": name, "arguments": arguments}
+
+
+class LLMClient:
+    """Chat against any OpenAI-compatible endpoint, including local Ollama."""
+
+    def __init__(
+        self,
+        log: RunLog | None = None,
+        *,
+        max_attempts: int = MAX_ATTEMPTS,
+        sleep: Callable[[float], None] = time.sleep,
+        client: Any | None = None,
+    ):
+        load_dotenv()
+        self.base_url = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
+        self.model = os.getenv("LLM_MODEL", "qwen2.5:7b")
+        self.api_key = os.getenv("LLM_API_KEY", "ollama")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        self.max_attempts = max_attempts
+        self._sleep = sleep
+        self._client = client or openai.OpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            max_retries=0,
+            timeout=float(os.getenv("LLM_TIMEOUT", "300")),
+        )
+        self.create = self._client.chat.completions.create
+        self.log = log or RunLog()
+
+    def _call(self, **kwargs: Any) -> Any:
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                return self.create(model=self.model, **kwargs)
+            except openai.RateLimitError as error:
+                if attempt == self.max_attempts:
+                    raise
+                delay = _retry_after_seconds(error)
+                if delay is None:
+                    delay = BACKOFF_DELAYS[min(attempt - 1, len(BACKOFF_DELAYS) - 1)]
+                logger.warning("LLM rate limited; retrying attempt %s/%s in %.2f seconds", attempt, self.max_attempts, delay)
+                self.log.write(event="retry", status=429, attempt=attempt, wait_s=float(delay))
+                self._sleep(delay)
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        stream: bool = True,
+        on_token: Callable[[str], None] | None = None,
+    ) -> Reply:
+        started = time.perf_counter()
+        params: dict[str, Any] = {"messages": messages, "stream": stream}
+        if tools:
+            params["tools"] = tools
+        reply = Reply(streamed=stream, model=self.model)
+
+        if not stream:
+            response = self._call(**params)
+            choices = getattr(response, "choices", None) or []
+            if choices:
+                message = choices[0].message
+                reply.content = message.content or ""
+                reply.tool_calls = [
+                    _tool_call(call.id, call.function.name, call.function.arguments)
+                    for call in (message.tool_calls or [])
+                ]
+            reply.model = getattr(response, "model", None) or self.model
+        else:
+            content: list[str] = []
+            calls_by_index: dict[int, dict[str, str]] = {}
+            last_model: str | None = None
+            for chunk in self._call(**params):
+                reply.chunks += 1
+                last_model = getattr(chunk, "model", None) or last_model
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = choices[0].delta
+                token = getattr(delta, "content", None)
+                if token:
+                    content.append(token)
+                    if on_token is not None:
+                        on_token(token)
+                for call_delta in getattr(delta, "tool_calls", None) or []:
+                    slot = calls_by_index.setdefault(call_delta.index, {"id": "", "name": "", "arguments": ""})
+                    if call_delta.id:
+                        slot["id"] += call_delta.id
+                    function_delta = call_delta.function
+                    if function_delta:
+                        if function_delta.name:
+                            slot["name"] += function_delta.name
+                        if function_delta.arguments:
+                            slot["arguments"] += function_delta.arguments
+            reply.content = "".join(content)
+            reply.tool_calls = [
+                _tool_call(call["id"], call["name"], call["arguments"])
+                for _, call in sorted(calls_by_index.items())
+            ]
+            reply.model = last_model or self.model
+
+        reply.latency_ms = int((time.perf_counter() - started) * 1000)
+        return reply
+
+
+class Conversation:
+    """A persistent message history and allowlisted function calling loop."""
+
+    def __init__(
+        self,
+        client: LLMClient,
+        system: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        functions: Mapping[str, Callable[..., Any]] | None = None,
+        conversation_id: str | None = None,
+        max_tool_rounds: int = 8,
+    ):
+        self.client = client
+        self.id = conversation_id or str(uuid.uuid4())
+        self.messages: list[dict[str, Any]] = []
+        self.history = self.messages  # Backward-compatible alias for the starter module.
+        self.tools = tools
+        self.functions = dict(functions or {})
+        self.turn = 0
+        self.max_tool_rounds = max_tool_rounds
+        if system:
+            self.add_system_message(system)
+
+    def add_message(self, role: str, content: Any, **fields: Any) -> dict[str, Any]:
+        if role not in {"system", "user", "assistant", "tool"}:
+            raise ValueError(f"Unsupported conversation role: {role}")
+        message = {"role": role, "content": content, **fields}
+        self.messages.append(message)
+        return message
+
+    def add_system_message(self, content: str) -> dict[str, Any]:
+        return self.add_message("system", content)
+
+    def add_user_message(self, content: str) -> dict[str, Any]:
+        return self.add_message("user", content)
+
+    def add_assistant_message(self, content: str, **fields: Any) -> dict[str, Any]:
+        return self.add_message("assistant", content, **fields)
+
+    def add_tool_message(self, content: str, tool_call_id: str, name: str | None = None) -> dict[str, Any]:
+        fields: dict[str, Any] = {"tool_call_id": tool_call_id}
+        if name:
+            fields["name"] = name
+        return self.add_message("tool", content, **fields)
+
+    def get_messages(self) -> list[dict[str, Any]]:
+        return [dict(message) for message in self.messages]
+
+    def ask(
+        self,
+        text: str,
+        on_token: Callable[[str], None] | None = None,
+        *,
+        allow_tools: bool = True,
+    ) -> str:
+        self.turn += 1
+        self.add_user_message(text)
+        self.client.log.write(conversation_id=self.id, turn=self.turn, role="user", content=text)
+
+        for _ in range(self.max_tool_rounds + 1):
+            reply = self.client.chat(
+                self.messages,
+                tools=self.tools if allow_tools else None,
+                stream=True,
+                on_token=on_token,
+            )
+            base_event = {
+                "conversation_id": self.id,
+                "turn": self.turn,
+                "role": "assistant",
+                "content": reply.content,
+                "streamed": reply.streamed,
+                "chunks": reply.chunks,
+                "model": reply.model,
+                "latency_ms": reply.latency_ms,
+            }
+            if not reply.tool_calls:
+                self.add_assistant_message(reply.content)
+                self.client.log.write(**base_event)
+                return reply.content
+
+            api_tool_calls = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])},
+                }
+                for call in reply.tool_calls
+            ]
+            self.add_assistant_message(reply.content or None, tool_calls=api_tool_calls)
+            self.client.log.write(**base_event, tool_calls=reply.tool_calls)
+            for call in reply.tool_calls:
+                function = self.functions.get(call["name"])
+                if function is None:
+                    raise ValueError(f"Tool is not registered: {call['name']}")
+                executed_arguments = dict(call["arguments"])
+                for parameter in inspect.signature(function).parameters.values():
+                    value = executed_arguments.get(parameter.name)
+                    if value is None:
+                        continue
+                    if parameter.annotation is int and not isinstance(value, int):
+                        if isinstance(value, bool):
+                            raise ValueError(f"Tool argument {parameter.name!r} must be an integer.")
+                        executed_arguments[parameter.name] = int(value)
+                result = function(**executed_arguments)
+                result_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+                self.add_tool_message(result_text, tool_call_id=call["id"], name=call["name"])
+                self.client.log.write(
+                    conversation_id=self.id,
+                    turn=self.turn,
+                    role="tool",
+                    tool_call_id=call["id"],
+                    name=call["name"],
+                    arguments=executed_arguments,
+                    content=result_text,
+                )
+        raise RuntimeError("The model kept requesting tools without producing a final answer.")
+
+
+def tool_spec(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    """Build an OpenAI-compatible function tool definition."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }

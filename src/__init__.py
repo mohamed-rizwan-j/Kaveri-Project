@@ -1,0 +1,1 @@
+"""Shared Midstone application modules."""
