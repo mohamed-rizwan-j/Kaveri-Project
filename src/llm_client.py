@@ -85,15 +85,15 @@ class LLMClient:
         log: RunLog | None = None,
         *,
         max_attempts: int = MAX_ATTEMPTS,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
         client: Any | None = None,
     ):
         load_dotenv()
         self.base_url = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
         self.model = os.getenv("LLM_MODEL", "qwen2.5:7b")
         self.api_key = os.getenv("LLM_API_KEY", "ollama")
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
+        if not 1 <= max_attempts <= MAX_ATTEMPTS:
+            raise ValueError(f"max_attempts must be between 1 and {MAX_ATTEMPTS}")
         self.max_attempts = max_attempts
         self._sleep = sleep
         self._client = client or openai.OpenAI(
@@ -110,6 +110,8 @@ class LLMClient:
             try:
                 return self.create(model=self.model, **kwargs)
             except openai.RateLimitError as error:
+                if getattr(error, "status_code", None) != 429:
+                    raise
                 if attempt == self.max_attempts:
                     raise
                 delay = _retry_after_seconds(error)
@@ -117,7 +119,10 @@ class LLMClient:
                     delay = BACKOFF_DELAYS[min(attempt - 1, len(BACKOFF_DELAYS) - 1)]
                 logger.warning("LLM rate limited; retrying attempt %s/%s in %.2f seconds", attempt, self.max_attempts, delay)
                 self.log.write(event="retry", status=429, attempt=attempt, wait_s=float(delay))
-                self._sleep(delay)
+                if self._sleep is None:
+                    time.sleep(delay)
+                else:
+                    self._sleep(delay)
 
     def chat(
         self,

@@ -10,7 +10,7 @@ from src.llm_client import Conversation, LLMClient, RunLog
 
 def make_client(create, **kwargs):
     api = NS(chat=NS(completions=NS(create=create)))
-    return LLMClient(client=api, sleep=kwargs.pop("sleep", lambda _seconds: None), **kwargs)
+    return LLMClient(client=api, **kwargs)
 
 
 def rate_limit(headers=None):
@@ -59,7 +59,7 @@ def test_streaming_combines_text_chunks_and_counts_chunks():
     assert reply.model == "test-model"
 
 
-def test_rate_limit_retries_two_times_then_succeeds():
+def test_rate_limit_retries_two_times_then_succeeds(monkeypatch):
     outcomes = [rate_limit(), rate_limit(), NS(choices=[], model="m")]
     calls = []
     sleeps = []
@@ -76,15 +76,20 @@ def test_rate_limit_retries_two_times_then_succeeds():
         def write(self, **event):
             log_events.append(event)
 
-    client = LLMClient(client=NS(chat=NS(completions=NS(create=create))), log=MemoryLog(), sleep=sleeps.append)
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    client = LLMClient(client=NS(chat=NS(completions=NS(create=create))), log=MemoryLog())
     result = client.chat([], stream=False)
     assert len(calls) == 3
     assert sleeps == [1.0, 2.0]
     assert len(log_events) == 2
+    assert log_events == [
+        {"event": "retry", "status": 429, "attempt": 1, "wait_s": 1.0},
+        {"event": "retry", "status": 429, "attempt": 2, "wait_s": 2.0},
+    ]
     assert result.content == ""
 
 
-def test_retry_uses_exponential_delays():
+def test_retry_uses_exponential_delays(monkeypatch):
     attempts = {"count": 0}
     sleeps = []
 
@@ -94,25 +99,29 @@ def test_retry_uses_exponential_delays():
             raise rate_limit()
         return NS(choices=[], model="m")
 
-    client = make_client(create, sleep=sleeps.append)
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    client = make_client(create)
     client.chat([], stream=False)
     assert sleeps == [1.0, 2.0, 4.0, 8.0]
 
 
-def test_retry_stops_after_five_total_attempts():
+def test_retry_stops_after_five_total_attempts(monkeypatch):
     attempts = []
 
     def create(**_kwargs):
         attempts.append(1)
         raise rate_limit()
 
-    client = make_client(create, sleep=lambda _seconds: None)
+    sleeps = []
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    client = make_client(create)
     with pytest.raises(openai.RateLimitError):
         client.chat([], stream=False)
     assert len(attempts) == 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
 
 
-def test_retry_after_header_is_respected():
+def test_retry_after_header_is_respected(monkeypatch):
     attempts = {"count": 0}
     sleeps = []
 
@@ -122,22 +131,58 @@ def test_retry_after_header_is_respected():
             raise rate_limit({"Retry-After": "3.5"})
         return NS(choices=[], model="m")
 
-    client = make_client(create, sleep=sleeps.append)
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    client = make_client(create)
     client.chat([], stream=False)
     assert sleeps == [3.5]
 
 
-def test_non_rate_limit_error_is_propagated_without_retry():
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [
+        (400, openai.BadRequestError),
+        (401, openai.AuthenticationError),
+        (403, openai.PermissionDeniedError),
+        (404, openai.NotFoundError),
+        (500, openai.InternalServerError),
+    ],
+)
+def test_non_429_http_errors_are_propagated_without_retry(status, error_type):
     attempts = []
 
     def create(**_kwargs):
         attempts.append(1)
-        raise RuntimeError("bad credentials")
+        request = httpx.Request("POST", "http://localhost/v1/chat/completions")
+        response = httpx.Response(status, request=request)
+        raise error_type("API request failed", response=response, body=None)
 
     client = make_client(create)
-    with pytest.raises(RuntimeError, match="bad credentials"):
+    with pytest.raises(error_type):
         client.chat([], stream=False)
     assert len(attempts) == 1
+
+
+def test_rate_limit_exception_with_non_429_status_is_not_retried(monkeypatch):
+    attempts = []
+    sleeps = []
+
+    def create(**_kwargs):
+        attempts.append(1)
+        request = httpx.Request("POST", "http://localhost/v1/chat/completions")
+        response = httpx.Response(500, request=request)
+        raise openai.RateLimitError("unexpected status", response=response, body=None)
+
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    client = make_client(create)
+    with pytest.raises(openai.RateLimitError):
+        client.chat([], stream=False)
+    assert len(attempts) == 1
+    assert sleeps == []
+
+
+def test_max_attempts_cannot_exceed_five():
+    with pytest.raises(ValueError, match="between 1 and 5"):
+        make_client(lambda **_kwargs: None, max_attempts=6)
 
 
 def test_streamed_tool_arguments_are_joined_by_tool_index():
@@ -166,9 +211,20 @@ def test_tool_response_uses_matching_id_and_is_sent_back_to_model():
 
     conversation = Conversation(FakeClient(), functions={"lookup": lambda key: {"value": key}})
     assert conversation.ask("find x") == "Found it."
+    assistant_tool_message = next(
+        message for message in calls[1]
+        if message["role"] == "assistant" and message.get("tool_calls")
+    )
+    assert assistant_tool_message["tool_calls"][0]["id"] == "actual-call-id"
     tool_message = next(message for message in calls[1] if message["role"] == "tool")
     assert tool_message["tool_call_id"] == "actual-call-id"
     assert json.loads(tool_message["content"]) == {"value": "x"}
+    assert calls[1].index(assistant_tool_message) < calls[1].index(tool_message)
+    assert [message["role"] for message in conversation.messages] == [
+        "user", "assistant", "tool", "assistant"
+    ]
+    assert conversation.messages[-2]["tool_call_id"] == "actual-call-id"
+    assert conversation.messages[-1]["content"] == "Found it."
 
 
 def test_conversation_can_disable_tools_for_a_turn():
