@@ -42,6 +42,44 @@ LLM_TIMEOUT=300
 
 Ollama's local OpenAI-compatible endpoint does not require a paid API key. `.env` is excluded from Git.
 
+## Use the shared client
+
+Create one `Conversation` per chat session. It keeps the message history between calls to
+`ask()`. To enable function calling, provide both the model-facing tool schema and a mapping
+from each tool name to the Python function that is allowed to run:
+
+```python
+from src.llm_client import Conversation, LLMClient, tool_spec
+
+def lookup_order(order_id: str) -> dict:
+    return {"order_id": order_id, "status": "shipped"}  # Replace with your application lookup.
+
+lookup_tool = tool_spec(
+    "lookup_order",
+    "Look up an order by its ID",
+    properties={"order_id": {"type": "string"}},
+    required=["order_id"],
+)
+conversation = Conversation(
+    LLMClient(),
+    tools=[lookup_tool],
+    functions={"lookup_order": lookup_order},
+)
+answer = conversation.ask(
+    "Check order A-123",
+    on_token=lambda token: print(token, end="", flush=True),
+)
+```
+
+The `on_token` callback receives each streamed text chunk. A turn can disable tool use with
+`conversation.ask("Answer without tools", allow_tools=False)`. Register only functions that
+are safe for model-selected arguments to call; tool schemas describe inputs but do not
+authorize or validate application access by themselves.
+
+The client retries HTTP 429 rate limits up to five total attempts. It honors a valid
+`Retry-After` header and otherwise waits 1, 2, 4, then 8 seconds between attempts. Other HTTP
+errors are raised to the caller without retrying.
+
 ## Database setup
 
 Extract your own Midstone 2 pack into `data/raw/`. It must contain:
