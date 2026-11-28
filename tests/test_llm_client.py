@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from types import SimpleNamespace as NS
 
 import httpx
@@ -135,6 +137,38 @@ def test_retry_after_header_is_respected(monkeypatch):
     client = make_client(create)
     client.chat([], stream=False)
     assert sleeps == [3.5]
+
+
+def test_invalid_retry_after_uses_exponential_backoff(monkeypatch):
+    attempts = []
+    sleeps = []
+
+    def create(**_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise rate_limit({"Retry-After": "not-a-delay"})
+        return NS(choices=[], model="m")
+
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    make_client(create).chat([], stream=False)
+    assert sleeps == [1.0]
+
+
+def test_retry_after_http_date_is_respected(monkeypatch):
+    attempts = []
+    sleeps = []
+    retry_at = datetime.now(timezone.utc) + timedelta(seconds=60)
+    retry_after = format_datetime(retry_at, usegmt=True)
+
+    def create(**_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise rate_limit({"Retry-After": retry_after})
+        return NS(choices=[], model="m")
+
+    monkeypatch.setattr("src.llm_client.time.sleep", sleeps.append)
+    make_client(create).chat([], stream=False)
+    assert 59.0 <= sleeps[0] <= 60.0
 
 
 @pytest.mark.parametrize(
