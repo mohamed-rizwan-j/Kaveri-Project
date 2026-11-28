@@ -19,7 +19,6 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 5
-BACKOFF_DELAYS = (1.0, 2.0, 4.0, 8.0)
 
 
 @dataclass
@@ -116,7 +115,8 @@ class LLMClient:
                     raise
                 delay = _retry_after_seconds(error)
                 if delay is None:
-                    delay = BACKOFF_DELAYS[min(attempt - 1, len(BACKOFF_DELAYS) - 1)]
+                    # Exponential backoff: 1, 2, 4, and 8 seconds for retries.
+                    delay = float(2 ** (attempt - 1))
                 logger.warning("LLM rate limited; retrying attempt %s/%s in %.2f seconds", attempt, self.max_attempts, delay)
                 self.log.write(event="retry", status=429, attempt=attempt, wait_s=float(delay))
                 if self._sleep is None:
